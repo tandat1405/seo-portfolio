@@ -1,0 +1,126 @@
+---
+title: "Expo CNG vs Bare Workflow: Rethinking RN Native Code"
+date: "2026-12-30"
+description: "Why Continuous Native Generation eliminates native directory maintenance and fundamentally changes React Native app architecture."
+tags: ["react-native","expo","architecture"]
+image: "/blog/images/2026-12-30-expo-cng-vs-bare-workflow-rethinking-rn-native-code.jpg"
+---
+
+Every React Native architect has felt the pain of a major version upgrade: resolving merge conflicts across dozens of generated files in `/ios` and `/android`, tracking down subtle Xcode build settings drift, and managing native SDK dependencies across distributed teams. For years, this was accepted as the unavoidable "native tax." Continuous Native Generation (CNG)—the architectural backbone of modern Expo—flips this paradigm entirely. By treating `/android` and `/ios` directories as ephemeral compilation targets rather than source control assets, CNG fundamentally redefines how we manage, scale, and upgrade React Native codebases.
+
+## The Bare Workflow’s Imperative Technical Debt
+
+In the traditional Bare workflow, native directories are checked into source control. Customizing native behavior—whether adding a push notification service, configuring deep links, or integrating an enterprise SDK—requires imperative, manual edits to native files:
+
+*   Modifying `AppDelegate.mm`, `MainApplication.kt`, and `build.gradle` directly.
+*   Manipulating raw XML files (`AndroidManifest.xml`, `Info.plist`).
+*   Configuring target settings, build phases, and link flags inside proprietary Xcode project files (`.pbxproj`).
+
+This approach creates severe maintainability issues. The native folders become a dumping ground of manual edits, un-documented native mutations, and version-locked third-party library patches. When React Native releases a new version (e.g., upgrading from 0.72 to 0.76 with the New Architecture enabled by default), upgrade tools fail to cleanly reconcile your custom native modifications with upstream structural changes. Developers end up manually diffing `rn-diff-purge` templates for days.
+
+## The CNG Shift: Native Directories as Ephemeral Build Artifacts
+
+CNG abstracts the `/android` and `/ios` folders away from your version control. Your repository contains only your JS/TS application code, asset pipelines, and declarative configurations. The native projects are generated dynamically on demand via `npx expo prebuild`.
+
+```text
+               ┌──────────────────────────┐
+               │    app.json / Plugins    │
+               └────────────┬─────────────┘
+                            │
+                    npx expo prebuild
+                            │
+               ┌────────────┴─────────────┐
+               ▼                          ▼
+      ┌─────────────────┐        ┌─────────────────┐
+      │  /android (git) │        │    /ios (git)   │
+      │   [Ignored]     │        │    [Ignored]    │
+      └─────────────────┘        └─────────────────┘
+```
+
+This model transforms how native modifications are made. Instead of imperatively mutating Xcode schemes or Kotlin files, you define changes declaratively through **Expo Config Plugins**. When a React Native upgrade occurs, you update your JS dependencies and run `npx expo prebuild --clean`. CNG regenerates fresh native projects target-aligned with the exact core React Native version you are targeting.
+
+## Under the Hood: Declarative Native Metaprogramming
+
+Config Plugins act as deterministic functions that intercept and transform the generated native files during the `prebuild` phase. The Expo CLI parses your `app.json` or `app.config.js`, evaluates the specified plugins, and executes AST (Abstract Syntax Tree) modifications and XML/JSON merges against the intermediate native project structures.
+
+Here is how a senior engineer writes a production-grade plugin to programmatically register a custom Android `BroadcastReceiver` without touching XML by hand:
+
+```typescript
+import { ConfigPlugin, withAndroidManifest } from '@expo/config-plugins';
+
+const withCustomReceiver: ConfigPlugin<{ receiverName: string }> = (
+  config,
+  { receiverName }
+) => {
+  return withAndroidManifest(config, async (config) => {
+    const manifest = config.modResults;
+    const mainApplication = manifest.manifest.application?.[0];
+
+    if (mainApplication) {
+      mainApplication['receiver'] = mainApplication['receiver'] || [];
+      mainApplication['receiver'].push({
+        $: {
+          'android:name': receiverName,
+          'android:exported': 'true',
+        },
+        'intent-filter': [
+          {
+            action: [
+              {
+                $: {
+                  'android:name': 'com.example.CUSTOM_ACTION',
+                },
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    return config;
+  });
+};
+
+export default withCustomReceiver;
+```
+
+By leveraging intermediate representations (`config.modResults`), Config Plugins guarantee that modifications are re-applied deterministically every time native code is generated, eliminating human error and configuration drift across developer machines and CI runner environments.
+
+## What About Custom Native Code?
+
+A common misconception among React Native engineers is that CNG limits your ability to write custom native code. If you cannot edit `MainActivity.kt` directly, how do you interface with low-level OS APIs or existing native SDKs?
+
+CNG solves this via **Local Expo Modules**. Instead of dropping Swift or Kotlin files into the root `/ios` or `/android` directories, you encapsulate custom native capabilities inside isolated, modular packages stored within your repository (e.g., `./modules/my-native-feature`).
+
+```text
+my-app/
+├── modules/
+│   └── secure-storage/
+│       ├── expo-module.config.json
+│       ├── ios/
+│       │   └── SecureStorageModule.swift
+│       ├── android/
+│       │   └── SecureStorageModule.kt
+│       └── index.ts
+├── app.json
+└── package.json
+```
+
+These local modules rely on the **Expo Modules API** (a modern, Swift/Kotlin-first abstraction built on top of JSI). During `npx expo prebuild`, Expo’s autolinking system discovers these local modules and links them directly into the generated native project. 
+
+### Benefits of the Local Module Approach:
+1. **Separation of Concerns:** Native business logic is cleanly decoupled from project configuration boilerplate.
+2. **Reusability:** Local modules can easily be extracted into standalone NPM packages.
+3. **Safety:** Upgrading React Native core underlying architecture (like moving from Bridge to JSI/Turbomodules) only requires updating the module interface, leaving project configuration untouched.
+
+## Architectural Implications & Takeaways
+
+Adopting CNG fundamentally shifts your application lifecycle management:
+
+1. **Zero-Drift CI/CD:** Continuous integration environments generate native builds from scratch using clean prebuild scripts, guaranteeing reproducible builds.
+2. **Simplified Monorepos:** In a monorepo setup, multiple React Native apps can consume shared Config Plugins and native modules effortlessly without duplicitous `.pbxproj` maintenance.
+3. **Trivial Upgrade Cycles:** Major React Native upgrades reduce from weeks of manual diffing to bumping your `expo` package version, updating dependencies, and regenerating native folders.
+
+### The Verdict
+
+Bare workflow native file management is an anti-pattern for modern React Native architecture. By leveraging Continuous Native Generation, enterprise teams decouple native runtime generation from domain logic. Treat your `/android` and `/ios` directories like Webpack or Vite output folders: **ephemeral, generated, and never checked into source control.**
